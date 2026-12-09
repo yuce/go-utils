@@ -57,6 +57,6 @@ func BenchmarkString_PtrStringer(b *testing.B) {
 func BenchmarkStringer(b *testing.B) {
 	st := Stringable{}
 	for b.Loop() {
-		st.String()
+		_ = st.String()
 	}
 }

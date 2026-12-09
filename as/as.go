@@ -5,7 +5,7 @@ import (
 	"reflect"
 )
 
-var stringPtrType = reflect.TypeOf((*string)(nil))
+var stringPtrType = reflect.TypeFor[*string]()
 
 // String tries to convert obj to a string.
 // It returns a string and true if obj is a string or it implements fmt.Stringer.

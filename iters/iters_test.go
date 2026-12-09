@@ -73,7 +73,6 @@ func TestIntRange(t *testing.T) {
 		},
 	}
 	for _, tc := range testCases {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			sl := slices.Collect(tc.it)
 			assert.SliceEqual(tc.target, sl)
@@ -104,7 +103,6 @@ func TestIntRange_Panics(t *testing.T) {
 		},
 	}
 	for _, tc := range testCases {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			err := recovers.Err(func() {
 				slices.Collect(tc.it)
