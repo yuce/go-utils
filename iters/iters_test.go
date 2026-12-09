@@ -105,7 +105,7 @@ func TestIntRange_Panics(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			err := recovers.Err(func() {
-				slices.Collect(tc.it)
+				_ = slices.Collect(tc.it)
 			})
 			assert.True(err != nil)
 		})
