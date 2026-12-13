@@ -136,7 +136,7 @@ func TestExecute_StaysClosedBelowThreshold(t *testing.T) {
 	failing := true
 
 	// Two failures (< 3): still closed.
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if err := b.Execute(failWhile(&failing)); err == nil {
 			t.Fatalf("call %d: expected an error", i)
 		}
@@ -171,7 +171,7 @@ func TestExecute_TripsAfterThreshold(t *testing.T) {
 	b := newOrFatal(t, cb.WithTripThreshold(n))
 	failing := true
 
-	for i := 0; i < n-1; i++ {
+	for i := range n - 1 {
 		if err := b.Execute(failWhile(&failing)); err == nil {
 			t.Fatalf("call %d: expected an error", i)
 		}
@@ -202,7 +202,7 @@ func TestExecute_OpenRejects(t *testing.T) {
 	}
 
 	calls := 0
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		err := b.Execute(func() error { calls++; return nil })
 		if !errors.Is(err, cb.ErrOpen) {
 			t.Fatalf("call %d: expected ErrOpen, got %v", i, err)
@@ -307,7 +307,7 @@ func TestExecute_HalfOpenSuccessesClose(t *testing.T) {
 	failing := true
 
 	// Trip at t=0 with two failures (threshold 2).
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if err := b.Execute(failWhile(&failing)); err == nil {
 			t.Fatalf("trip call %d: expected an error", i)
 		}
@@ -366,7 +366,7 @@ func TestExecute_ResetFromAnyState(t *testing.T) {
 	t.Run("FromHalfOpen", func(t *testing.T) {
 		b, clk := withFakeClock(t, cb.WithTripThreshold(2), cb.WithCooldown(time.Second))
 		failing := true
-		for i := 0; i < 2; i++ { // trip at t=0 (threshold 2)
+		for range 2 { // trip at t=0 (threshold 2)
 			_ = b.Execute(failWhile(&failing))
 		}
 		clk.Advance(time.Second) // move to a probe-eligible point (still Open until a call)
@@ -549,33 +549,31 @@ func TestExecute_SingleProbeUnderConcurrentFanout(t *testing.T) {
 	}
 	clk.Advance(time.Second) // cooldown expired: the next admitted call becomes a probe
 
-	var entered int64                    // number of times f actually ran; must be exactly 1
+	var entered atomic.Int64             // number of times f actually ran; must be exactly 1
 	release := make(chan struct{})       // the probe blocks here to hold the open window
 	rejected := make(chan struct{}, n-1) // buffered so rejected goroutines never block
 
 	var wg sync.WaitGroup
-	for i := 0; i < n; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range n {
+		wg.Go(func() {
 			err := b.Execute(func() error {
-				atomic.AddInt64(&entered, 1)
+				entered.Add(1)
 				<-release // stay in flight so every rival observes the open window
 				return nil
 			})
 			if errors.Is(err, cb.ErrOpen) {
 				rejected <- struct{}{}
 			}
-		}()
+		})
 	}
 
 	// Drain all N-1 rejections. This guarantees every rival goroutine has finished
 	// before we release the probe, so `entered` is final when asserted below.
-	for i := 0; i < n-1; i++ {
+	for range n - 1 {
 		<-rejected
 	}
 
-	if got := atomic.LoadInt64(&entered); got != 1 {
+	if got := entered.Load(); got != 1 {
 		t.Fatalf("expected exactly one probe to run f, got %d", got)
 	}
 
@@ -621,11 +619,9 @@ func TestExecute_MixedLoadConcurrency(t *testing.T) {
 	}()
 
 	var wg sync.WaitGroup
-	for w := 0; w < writers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := 0; i < iters; i++ {
+	for range writers {
+		wg.Go(func() {
+			for range iters {
 				_ = b.Execute(func() error {
 					if failFlag.Load() {
 						return errors.New("boom")
@@ -640,7 +636,7 @@ func TestExecute_MixedLoadConcurrency(t *testing.T) {
 					return
 				}
 			}
-		}()
+		})
 	}
 
 	wg.Wait()
