@@ -30,6 +30,9 @@ package cb
 
 import (
 	"context"
+	"errors"
+	"math"
+	"math/rand/v2"
 	"sync"
 	"time"
 )
@@ -52,6 +55,15 @@ type breakerConfig struct {
 	cooldown          time.Duration
 	halfOpenSuccesses int
 	clock             func() time.Time
+
+	// Retry configuration (all optional; zero retries is the default).
+	maxRetries  int
+	backoffBase time.Duration
+	backoffMult float64
+	backoffMax  time.Duration
+	retryPred   func(error) bool
+	jitter      float64
+	sleep       func(time.Duration) // backoff wait; defaults to time.Sleep, overridable in tests
 }
 
 func defaultConfig() breakerConfig {
@@ -60,6 +72,14 @@ func defaultConfig() breakerConfig {
 		cooldown:          30 * time.Second,
 		halfOpenSuccesses: 1,
 		clock:             time.Now,
+
+		maxRetries:  0,
+		backoffBase: 50 * time.Millisecond,
+		backoffMult: 2.0,
+		backoffMax:  5 * time.Second,
+		retryPred:   func(error) bool { return true },
+		jitter:      0,
+		sleep:       time.Sleep,
 	}
 }
 
@@ -88,6 +108,48 @@ func WithHalfOpenSuccesses(n int) Option {
 // A nil clock is invalid and causes New to return an error.
 func WithClock(clock func() time.Time) Option {
 	return func(c *breakerConfig) { c.clock = clock }
+}
+
+// WithMaxRetries sets the maximum number of retry attempts after the initial
+// call. Total invocations of f = 1 + n. n must be >= 0; otherwise New returns
+// an error. Default is 0 (no retries — current behavior).
+func WithMaxRetries(n int) Option {
+	return func(c *breakerConfig) { c.maxRetries = n }
+}
+
+// WithRetryBackoff configures the exponential backoff schedule between retry
+// attempts. base is the initial delay, multiplier scales each subsequent delay,
+// and max caps the per-attempt delay. All must be > 0; otherwise New returns an error.
+// Defaults: base=50ms, multiplier=2.0, max=5s.
+func WithRetryBackoff(base time.Duration, multiplier float64, max time.Duration) Option {
+	return func(c *breakerConfig) {
+		c.backoffBase = base
+		c.backoffMult = multiplier
+		c.backoffMax = max
+	}
+}
+
+// WithRetryPredicate sets a function that determines whether a failed attempt's
+// error is retryable. If the predicate returns false, retries stop immediately
+// and the error is returned (and recorded as a failure). The default predicate
+// retries on all errors. A nil predicate is invalid; New returns an error.
+func WithRetryPredicate(fn func(error) bool) Option {
+	return func(c *breakerConfig) { c.retryPred = fn }
+}
+
+// WithRetryJitter enables or configures random jitter applied to each backoff
+// delay. The actual wait becomes: delay * (1 ± jitter/2), i.e., uniformly
+// distributed in [delay*(1-jitter/2), delay*(1+jitter/2)]. jitter must be in
+// [0, 1]; otherwise New returns an error. Default is 0 (no jitter).
+func WithRetryJitter(jitter float64) Option {
+	return func(c *breakerConfig) { c.jitter = jitter }
+}
+
+// withSleep overrides the backoff wait function. It exists solely so tests can
+// observe and control the delays without real sleeping; it is not part of the
+// public API surface callers are expected to use.
+func withSleep(fn func(time.Duration)) Option {
+	return func(c *breakerConfig) { c.sleep = fn }
 }
 
 // CircuitBreaker is a thread-safe circuit breaker. All methods are safe for
@@ -132,7 +194,44 @@ func (c breakerConfig) validate() error {
 	if c.clock == nil {
 		return &InvalidOptionError{Name: "Clock", Value: nil, Reason: "must not be nil"}
 	}
+	if c.maxRetries < 0 {
+		return &InvalidOptionError{Name: "MaxRetries", Value: c.maxRetries, Reason: "must be >= 0"}
+	}
+	if c.backoffBase <= 0 {
+		return &InvalidOptionError{Name: "RetryBackoff.Base", Value: c.backoffBase, Reason: "must be > 0"}
+	}
+	if c.backoffMult <= 0 {
+		return &InvalidOptionError{Name: "RetryBackoff.Multiplier", Value: c.backoffMult, Reason: "must be > 0"}
+	}
+	if c.backoffMax <= 0 {
+		return &InvalidOptionError{Name: "RetryBackoff.Max", Value: c.backoffMax, Reason: "must be > 0"}
+	}
+	if c.retryPred == nil {
+		return &InvalidOptionError{Name: "RetryPredicate", Value: nil, Reason: "must not be nil"}
+	}
+	if c.jitter < 0 || c.jitter > 1 {
+		return &InvalidOptionError{Name: "RetryJitter", Value: c.jitter, Reason: "must be in [0, 1]"}
+	}
+	if c.sleep == nil {
+		return &InvalidOptionError{Name: "Sleep", Value: nil, Reason: "must not be nil"}
+	}
 	return nil
+}
+
+// backoffDelay returns the wait before retry attempt k (1-based: k=1 is the
+// first retry). The delay grows exponentially and is capped at backoffMax; when
+// jitter > 0 it is multiplied by a uniform random factor in [1-j/2, 1+j/2].
+func (c breakerConfig) backoffDelay(k int) time.Duration {
+	d := float64(c.backoffBase) * math.Pow(c.backoffMult, float64(k-1))
+	if d > float64(c.backoffMax) {
+		d = float64(c.backoffMax)
+	}
+	if c.jitter > 0 {
+		// Uniform in [d*(1-j/2), d*(1+j/2)]: center d, half-width d*j/2.
+		spread := d * c.jitter / 2
+		d += (rand.Float64()*2 - 1) * spread
+	}
+	return time.Duration(d)
 }
 
 // runKind records how an admitted call should be treated when its outcome is
@@ -210,10 +309,11 @@ func (b *CircuitBreaker) record(k runKind, err error) {
 	}
 }
 
-// do admits a call, runs f with the lock released (D2), then records the outcome.
-// It returns (ErrOpen, false) when rejected; otherwise (f's error, true). The ran
-// flag lets value variants distinguish a breaker rejection from f returning ErrOpen.
-func (b *CircuitBreaker) do(f func() error) (err error, ran bool) {
+// do admits a call, runs f with retries (when configured) while the lock is
+// released (D2), then records the final outcome. It returns (ErrOpen, false) when
+// rejected; otherwise (the final error, true). The ran flag lets value variants
+// distinguish a breaker rejection from f returning ErrOpen.
+func (b *CircuitBreaker) do(cancel <-chan struct{}, ctxErr func() error, f func() error) (err error, ran bool) {
 	b.mu.Lock()
 	kind, ok := b.admit()
 	if !ok {
@@ -222,7 +322,7 @@ func (b *CircuitBreaker) do(f func() error) (err error, ran bool) {
 	}
 	b.mu.Unlock()
 
-	err = f() // runs outside the lock so slow calls don't serialize callers (D2)
+	err = b.runWithRetries(cancel, ctxErr, f) // runs outside the lock so slow calls don't serialize callers (D2)
 
 	b.mu.Lock()
 	b.record(kind, err)
@@ -230,10 +330,48 @@ func (b *CircuitBreaker) do(f func() error) (err error, ran bool) {
 	return err, true
 }
 
+// runWithRetries invokes f, retrying on retryable errors with exponential
+// backoff. cancel is the calling context's Done channel and ctxErr its Err
+// function; both may be nil for non-context calls, in which case a backoff wait
+// cannot be interrupted. Exactly one outcome is returned: nil on success,
+// otherwise the last error from f (returned unchanged), or ctxErr() when the
+// context is cancelled during a backoff wait.
+func (b *CircuitBreaker) runWithRetries(cancel <-chan struct{}, ctxErr func() error, f func() error) error {
+	if b.cfg.maxRetries == 0 {
+		return f() // fast path: no retry overhead
+	}
+
+	var err error
+	for attempt := 0; ; attempt++ {
+		err = f()
+		if err == nil {
+			return nil
+		}
+		// ErrSkipRetry takes precedence over the predicate: a definitive answer
+		// from the dependency is not retried, even when the predicate allows it.
+		if errors.Is(err, ErrSkipRetry) {
+			return err
+		}
+		if attempt >= b.cfg.maxRetries || !b.cfg.retryPred(err) {
+			return err
+		}
+		delay := b.cfg.backoffDelay(attempt + 1)
+		if cancel != nil {
+			select {
+			case <-cancel:
+				return ctxErr()
+			case <-time.After(delay):
+			}
+		} else {
+			b.cfg.sleep(delay)
+		}
+	}
+}
+
 // Execute runs f if the circuit allows it and records the outcome. It returns
 // ErrOpen without calling f when the circuit is open.
 func (b *CircuitBreaker) Execute(f func() error) error {
-	err, _ := b.do(f)
+	err, _ := b.do(nil, nil, f)
 	return err
 }
 
@@ -243,7 +381,7 @@ func (b *CircuitBreaker) Execute(f func() error) error {
 // error is passed through as-is (it is not confused with a breaker rejection).
 func (b *CircuitBreaker) ExecuteValue[T any](f func() (T, error)) (T, error) {
 	var v T
-	err, ran := b.do(func() error {
+	err, ran := b.do(nil, nil, func() error {
 		var e error
 		v, e = f()
 		return e
@@ -255,10 +393,12 @@ func (b *CircuitBreaker) ExecuteValue[T any](f func() (T, error)) (T, error) {
 }
 
 // ExecuteCtx is like Execute for context-aware operations. ctx is passed to f
-// only; the breaker neither inspects it nor cancels on it. When the circuit is
-// open it returns ErrOpen without calling f.
+// only; the breaker neither inspects it nor cancels on it, except that a
+// cancelled ctx aborts an in-flight backoff wait (recording a failure) when
+// retries are enabled. When the circuit is open it returns ErrOpen without
+// calling f.
 func (b *CircuitBreaker) ExecuteCtx(ctx context.Context, f func(context.Context) error) error {
-	err, _ := b.do(func() error { return f(ctx) })
+	err, _ := b.do(ctx.Done(), ctx.Err, func() error { return f(ctx) })
 	return err
 }
 
@@ -267,7 +407,7 @@ func (b *CircuitBreaker) ExecuteCtx(ctx context.Context, f func(context.Context)
 // without calling f.
 func (b *CircuitBreaker) ExecuteValueCtx[T any](ctx context.Context, f func(context.Context) (T, error)) (T, error) {
 	var v T
-	err, ran := b.do(func() error {
+	err, ran := b.do(ctx.Done(), ctx.Err, func() error {
 		var e error
 		v, e = f(ctx)
 		return e

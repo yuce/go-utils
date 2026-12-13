@@ -3,6 +3,7 @@ package cb_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -629,6 +630,341 @@ func TestExecute_MixedLoadConcurrency(t *testing.T) {
 					return nil
 				})
 				// The state must always be one of the three legal values.
+				switch s := b.State(); s {
+				case cb.Closed, cb.Open, cb.HalfOpen:
+				default:
+					t.Errorf("observed invalid circuit state %d", int(s))
+					return
+				}
+			}
+		})
+	}
+
+	wg.Wait()
+	close(stop)
+}
+
+// TestNew_InvalidRetryOptions verifies each out-of-range retry option yields a nil
+// breaker and an error satisfying errors.As(&cb.InvalidOptionError{}).
+func TestNew_InvalidRetryOptions(t *testing.T) {
+	tests := []struct {
+		name   string
+		option cb.Option
+	}{
+		{"MaxRetries_Negative", cb.WithMaxRetries(-1)},
+		{"RetryBackoff_ZeroBase", cb.WithRetryBackoff(0, 2.0, time.Second)},
+		{"RetryBackoff_NegativeMultiplier", cb.WithRetryBackoff(time.Millisecond, -1, time.Second)},
+		{"RetryBackoff_ZeroMax", cb.WithRetryBackoff(time.Millisecond, 2.0, 0)},
+		{"RetryPredicate_Nil", cb.WithRetryPredicate(nil)},
+		{"RetryJitter_Negative", cb.WithRetryJitter(-0.1)},
+		{"RetryJitter_AboveOne", cb.WithRetryJitter(1.5)},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			b, err := cb.New(tc.option)
+			if b != nil {
+				t.Fatalf("expected nil breaker for invalid option %s", tc.name)
+			}
+			var ioe *cb.InvalidOptionError
+			if !errors.As(err, &ioe) {
+				t.Fatalf("expected error to satisfy *cb.InvalidOptionError, got: %v", err)
+			}
+			if ioe.Name == "" || ioe.Reason == "" {
+				t.Fatalf("expected non-empty Name and Reason, got %+v", ioe)
+			}
+		})
+	}
+}
+
+// TestNew_ValidRetryOptions verifies New accepts every retry option at valid values.
+func TestNew_ValidRetryOptions(t *testing.T) {
+	b := newOrFatal(
+		t,
+		cb.WithMaxRetries(3),
+		cb.WithRetryBackoff(time.Millisecond, 2.0, time.Second),
+		cb.WithRetryPredicate(func(error) bool { return false }),
+		cb.WithRetryJitter(1.0),
+	)
+	if b == nil {
+		t.Fatal("expected non-nil breaker")
+	}
+}
+
+// TestExecute_Retry_SucceedsOnSecondAttempt: f fails once then succeeds; the call
+// returns nil and the breaker records a success (failure count unchanged).
+// (spec scenario 12)
+func TestExecute_Retry_SucceedsOnSecondAttempt(t *testing.T) {
+	// Threshold 1: if the internal transient failure had been recorded, the circuit
+	// would already be Open. Staying Closed proves only the final (successful)
+	// outcome was recorded — the "one record per Execute" invariant.
+	b := newOrFatal(t, cb.WithTripThreshold(1), cb.WithMaxRetries(3))
+
+	var calls int
+	err := b.Execute(func() error {
+		calls++
+		if calls == 1 {
+			return errors.New("transient")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("expected success after a retry, got %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("expected f to be called exactly twice, got %d", calls)
+	}
+	if s := b.State(); s != cb.Closed {
+		t.Fatalf("expected Closed after a retried success (no failure recorded), got %v", s)
+	}
+}
+
+// TestExecute_Retry_ExhaustedReturnsLastError: f always fails; with MaxRetries = 2
+// it is called exactly 3 times and the last error (identity preserved) is returned.
+// The breaker records one failure. (spec scenario 13)
+func TestExecute_Retry_ExhaustedReturnsLastError(t *testing.T) {
+	sentinel := errors.New("dep down")
+	b := newOrFatal(t, cb.WithTripThreshold(1), cb.WithMaxRetries(2))
+
+	var calls int
+	err := b.Execute(func() error {
+		calls++
+		return sentinel
+	})
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("expected the last f error to be returned unchanged, got %v", err)
+	}
+	if calls != 3 { // initial + 2 retries
+		t.Fatalf("expected f to be called exactly 3 times, got %d", calls)
+	}
+	// One failure recorded: threshold 1 means the single recorded failure trips it.
+	if s := b.State(); s != cb.Open {
+		t.Fatalf("expected Open after one recorded failure (threshold 1), got %v", s)
+	}
+}
+
+// TestExecute_Retry_NonRetryableStopsImmediately: a predicate returning false for a
+// specific error stops retries on the first attempt even though MaxRetries > 0.
+// (spec scenario 14)
+func TestExecute_Retry_NonRetryableStopsImmediately(t *testing.T) {
+	perm := errors.New("permission denied")
+	b := newOrFatal(
+		t,
+		cb.WithMaxRetries(5),
+		cb.WithRetryPredicate(func(err error) bool { return !errors.Is(err, perm) }),
+	)
+
+	var calls int
+	err := b.Execute(func() error {
+		calls++
+		return perm
+	})
+	if !errors.Is(err, perm) {
+		t.Fatalf("expected the non-retryable error to be returned, got %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("expected f to be called exactly once for a non-retryable error, got %d", calls)
+	}
+}
+
+// TestExecute_Retry_SkipRetryStopsEvenWhenPredicateAllows: an attempt returning an
+// error matching ErrSkipRetry stops retries immediately even with the default
+// all-retrying predicate; f is called exactly once and the returned error still
+// matches ErrSkipRetry. (spec scenario 23)
+func TestExecute_Retry_SkipRetryStopsEvenWhenPredicateAllows(t *testing.T) {
+	b := newOrFatal(t, cb.WithMaxRetries(5))
+
+	var calls int
+	err := b.Execute(func() error {
+		calls++
+		return fmt.Errorf("cb: %w: invalid argument", cb.ErrSkipRetry)
+	})
+	if !errors.Is(err, cb.ErrSkipRetry) {
+		t.Fatalf("expected the returned error to still match ErrSkipRetry, got %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("expected f to be called exactly once when ErrSkipRetry is returned, got %d", calls)
+	}
+}
+
+// TestExecute_Retry_SkipRetryBeatsNonRetryablePredicate: an error matching both a
+// non-retryable predicate error and ErrSkipRetry still stops immediately (skip has
+// precedence). (spec scenario 23, wrapped case)
+func TestExecute_Retry_SkipRetryBeatsNonRetryablePredicate(t *testing.T) {
+	perm := errors.New("permission denied")
+	b := newOrFatal(
+		t,
+		cb.WithMaxRetries(5),
+		cb.WithRetryPredicate(func(err error) bool { return !errors.Is(err, perm) }),
+	)
+
+	var calls int
+	err := b.Execute(func() error {
+		calls++
+		return fmt.Errorf("cb: %w and %w", cb.ErrSkipRetry, perm)
+	})
+	if !errors.Is(err, cb.ErrSkipRetry) || !errors.Is(err, perm) {
+		t.Fatalf("expected the returned error to match both sentinels, got %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("expected f to be called exactly once, got %d", calls)
+	}
+}
+
+// TestExecute_Retry_CtxCancelDuringBackoff: a context cancelled during the backoff
+// wait aborts remaining retries immediately; the call returns ctx.Err(), f is not
+// re-invoked, and the outcome is recorded as a failure. (spec scenario 18)
+func TestExecute_Retry_CtxCancelDuringBackoff(t *testing.T) {
+	b := newOrFatal(t, cb.WithTripThreshold(1), cb.WithMaxRetries(3))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var calls int
+	err := b.ExecuteCtx(ctx, func(context.Context) error {
+		calls++
+		cancel() // cancel while the breaker is about to enter its backoff wait
+		return errors.New("transient")
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("expected f to be called exactly once (no retry after cancel), got %d", calls)
+	}
+	// Cancellation is recorded as a failure: threshold 1 trips the circuit.
+	if s := b.State(); s != cb.Open {
+		t.Fatalf("expected Open after a cancellation recorded as a failure, got %v", s)
+	}
+}
+
+// TestExecute_Retry_DoesNotInflateTripThreshold: with TripThreshold = 2 and
+// MaxRetries = 3 and f always failing, two Execute calls (each internally calling
+// f 4 times) trip the circuit. Total f invocations = 8 but only 2 failures are
+// recorded — retries do not accelerate tripping. (spec scenario 19)
+func TestExecute_Retry_DoesNotInflateTripThreshold(t *testing.T) {
+	b := newOrFatal(t, cb.WithTripThreshold(2), cb.WithMaxRetries(3))
+
+	var calls int
+	failing := func() error {
+		calls++
+		return errors.New("boom")
+	}
+
+	// First call: 4 internal f invocations, 1 recorded failure -> still Closed.
+	if err := b.Execute(failing); err == nil {
+		t.Fatal("expected the first call to fail")
+	}
+	if s := b.State(); s != cb.Closed {
+		t.Fatalf("after one recorded failure (< threshold 2), expected Closed, got %v", s)
+	}
+
+	// Second call: another 4 invocations, 1 more recorded failure -> trips.
+	if err := b.Execute(failing); err == nil {
+		t.Fatal("expected the second call to fail")
+	}
+	if s := b.State(); s != cb.Open {
+		t.Fatalf("after two recorded failures (threshold 2), expected Open, got %v", s)
+	}
+
+	if calls != 8 { // 4 + 4
+		t.Fatalf("expected f to be called 8 times total, got %d", calls)
+	}
+}
+
+// TestExecute_Retry_HalfOpenProbeRetries: a half-open probe whose f fails once then
+// succeeds (via retry) counts as exactly one successful probe; with
+// HalfOpenSuccesses = 1 the circuit closes. (spec scenario 20)
+func TestExecute_Retry_HalfOpenProbeRetries(t *testing.T) {
+	b, clk := withFakeClock(
+		t,
+		cb.WithTripThreshold(1),
+		cb.WithCooldown(time.Second),
+		cb.WithMaxRetries(3),
+	)
+	failing := true
+	_ = b.Execute(failWhile(&failing)) // trip at t=0
+	if s := b.State(); s != cb.Open {
+		t.Fatalf("expected Open after trip, got %v", s)
+	}
+
+	clk.Advance(time.Second) // cooldown expires: next call is a probe
+	failing = false          // the probe's f now succeeds (after one internal retry)
+
+	var calls int
+	err := b.Execute(func() error {
+		calls++
+		if calls == 1 {
+			return errors.New("probe blip")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("expected the retried probe to succeed, got %v", err)
+	}
+	if s := b.State(); s != cb.Closed {
+		t.Fatalf("a successful single-success probe should close the circuit, got %v", s)
+	}
+}
+
+// TestExecute_Retry_DefaultZeroRetriesNoOverhead: with MaxRetries = 0 (the default)
+// a failing f is called exactly once and there is no backoff wait — behavior is
+// identical to the pre-retry package. (spec scenario 21)
+func TestExecute_Retry_DefaultZeroRetriesNoOverhead(t *testing.T) {
+	b := newOrFatal(t) // default: MaxRetries = 0
+
+	var calls int
+	err := b.Execute(func() error {
+		calls++
+		return errors.New("boom")
+	})
+	if err == nil {
+		t.Fatal("expected an error from the failing f")
+	}
+	if calls != 1 {
+		t.Fatalf("with zero retries f must be called exactly once, got %d", calls)
+	}
+}
+
+// TestExecute_Retry_ConcurrentUnderRace: many goroutines call Execute with retries
+// enabled while a fake clock advances; all complete without panic or data race and
+// the state always reports a legal value. (spec scenario 22)
+func TestExecute_Retry_ConcurrentUnderRace(t *testing.T) {
+	const (
+		goroutines = 16
+		iters      = 200
+	)
+
+	b, clk := withFakeClock(
+		t,
+		cb.WithTripThreshold(3),
+		cb.WithCooldown(time.Millisecond),
+		cb.WithMaxRetries(2),
+	)
+
+	var failFlag atomic.Bool
+	failFlag.Store(true)
+
+	stop := make(chan struct{})
+	go func() {
+		for {
+			clk.Advance(time.Millisecond)
+			select {
+			case <-stop:
+				return
+			default:
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	for range goroutines {
+		wg.Go(func() {
+			for range iters {
+				_ = b.Execute(func() error {
+					if failFlag.Load() {
+						return errors.New("boom")
+					}
+					return nil
+				})
 				switch s := b.State(); s {
 				case cb.Closed, cb.Open, cb.HalfOpen:
 				default:

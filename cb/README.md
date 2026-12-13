@@ -60,6 +60,51 @@ through to your function; the breaker itself never inspects or cancels on it.
 Inspect the current state with `State()` (returns `cb.Closed`, `cb.Open`, or
 `cb.HalfOpen`) and force-close the circuit from any state with `Reset()`.
 
+## Retries
+
+By default each `Execute` call invokes your function exactly once. To absorb
+short-lived faults (network blips, connection resets) you can enable per-call
+retries with exponential backoff. All four `Execute` variants honor these options:
+
+```go
+breaker, err := cb.New(
+    cb.WithMaxRetries(3),                 // up to 3 retries after the initial call (4 invocations total)
+    cb.WithRetryBackoff(50*time.Millisecond, 2.0, 5*time.Second), // base delay, multiplier, cap
+    cb.WithRetryJitter(0.5),              // optional: ±25% randomization of each delay
+    cb.WithRetryPredicate(isTransient),   // optional: only retry errors for which this returns true
+)
+```
+
+Defaults when you set only `cb.WithMaxRetries(n)`: base delay 50ms, multiplier
+2.0, cap 5s, no jitter, and a predicate that retries on every error.
+
+**How retries interact with the breaker.** A single `Execute` call records exactly
+one outcome — the *final* result — regardless of how many internal attempts ran.
+Retries therefore never accelerate tripping: with `WithTripThreshold(2)` and
+`WithMaxRetries(3)`, a call that fails all 4 internal invocations counts as one
+failure toward the threshold, not four. A half-open probe that retries internally
+still counts as exactly one probe.
+
+**Stopping early.** Retries stop (and the last error is returned unchanged) when:
+the operation succeeds; an attempt returns an error matching `cb.ErrSkipRetry`
+(via `errors.Is`) — use this when your function knows a retry cannot succeed, e.g.
+a permanent "invalid argument"; or the configured predicate reports the error as
+non-retryable. `ErrSkipRetry` takes precedence over the predicate.
+
+**Context cancellation.** In the `*Ctx` variants a cancelled context aborts an
+in-flight backoff wait immediately; the call returns `ctx.Err()` and the outcome
+is recorded as a failure. The non-context variants have no cancellation point and
+run their retry sequence to completion.
+
+```go
+err := breaker.Execute(func() error {
+    return client.Call(ctx)
+})
+if errors.Is(err, cb.ErrSkipRetry) {
+    // the dependency gave a definitive answer; no retry was attempted
+}
+```
+
 ## Example
 
 A runnable demo of the full lifecycle — trip, reject, probe, recover — lives in
